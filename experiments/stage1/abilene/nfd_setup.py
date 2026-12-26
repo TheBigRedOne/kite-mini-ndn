@@ -220,6 +220,10 @@ def install_trace_strategy(net, binaries):
 def assert_no_data_prefix_route(net, binaries):
     leaks = {}
     for host in net.hosts:
+        # The Producer is expected to register its own local data prefix.
+        # That registration is not a forbidden static routing shortcut.
+        if host.name == PRODUCER_NAME:
+            continue
         fib = nfdc(host, binaries, "fib list")
         if DATA_PREFIX in fib:
             leaks[host.name] = fib

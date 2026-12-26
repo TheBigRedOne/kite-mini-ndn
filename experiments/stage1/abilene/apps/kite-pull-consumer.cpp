@@ -10,7 +10,6 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 
-#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -25,7 +24,7 @@ ndn::time::nanoseconds
 monotonicNow()
 {
   return ndn::time::duration_cast<ndn::time::nanoseconds>(
-    std::chrono::steady_clock::now().time_since_epoch());
+    ndn::time::steady_clock::now().time_since_epoch());
 }
 
 class JsonlLogger
@@ -82,7 +81,7 @@ private:
     }
     if (first) {
       m_sendScheduled = true;
-      m_sendEvent = m_scheduler.schedule(0_ms, [this] { sendPacket(); });
+      m_sendEvent = m_scheduler.schedule(ndn::time::milliseconds(0), [this] { sendPacket(); });
       m_first = false;
     }
     else if (!m_sendScheduled) {
@@ -95,7 +94,7 @@ private:
   void
   sendPacket()
   {
-    m_sendEvent.reset();
+    m_sendEvent.release();
     m_sendScheduled = false;
     if (!m_running) {
       return;
