@@ -31,10 +31,10 @@ Validated protocol versions expected by this harness:
 
 | Original ndnSIM | This harness |
 |---|---|
-| 11 Abilene routers and 14 backbone links from `topo-abilene-mod.txt` | Same names, numbering, and link list |
+| 11 Abilene routers and 14 backbone links from `topo-abilene-mod.txt` | Same numbering and link list. Mini-NDN operational names keep the original city names except three aliases required by the 15-byte Linux ifname limit: `Los-Angeles`→`LosAngeles`, `Kansas-City`→`KansasCity`, `Indianapolis`→`Indnapolis`. The original-to-operational mapping is recorded in run metadata. |
 | Point-to-point 1 Gbps / 10 ms, queue 10000 | Mini-NDN `TCLink` `bw=1000`, `delay=10ms`, `max_queue_size=10000` |
 | Consumer on node 11 attached to configurable backbone node | Host `consumer` attached to the selected backbone router; pilot uses node 0 `Seattle` |
-| RV on node 12 attached to node 5 `Kansas-City` | Host `rv` attached to `Kansas-City` |
+| RV on node 12 attached to node 5 `Kansas-City` | Host `rv` attached to operational node `KansasCity` (original node 5) |
 | One mobile producer with Wi-Fi STA | Host `producer` with explicit links to every AP; only one attachment is up |
 | `RandomWalk2d` + 802.11 association, range 100 m | Seeded RandomWalk2d-style walk over the original AP coordinates and 100 m range; association is a documented adaptation |
 | `StaAssoc` calls `OnAssociation()` | After the new link, UDP faces, and `/rv` route are ready, the harness sends `SIGUSR1` to the existing `kiteproducer` process |

@@ -18,10 +18,11 @@ from abilene import (
     LINK_QUEUE,
     PRODUCER_NAME,
     PRODUCER_SUFFIX,
-    ROUTERS,
+    ORIGINAL_BACKBONE_LINKS,
     RV_NAME,
     RV_PREFIX,
     make_topo,
+    router_name_mapping,
 )
 from attach import attach_producer, notify_association
 from collect import collect_run
@@ -92,8 +93,9 @@ def write_metadata(run_dir, binaries, timeline, variant, nfd_info):
         "binaries": binaries,
         "consumer_bin": os.environ.get("KITE_CONSUMER_BIN"),
         "topology": {
-            "routers": [{"id": i, "name": n} for i, n in ROUTERS],
+            "routers": router_name_mapping(),
             "backbone_links": BACKBONE_LINKS,
+            "original_backbone_links": ORIGINAL_BACKBONE_LINKS,
             "link_bw_mbps": LINK_BW_MBPS,
             "link_delay": LINK_DELAY,
             "link_queue": LINK_QUEUE,

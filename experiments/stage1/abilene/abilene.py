@@ -1,7 +1,12 @@
 """Original Abilene topology and addressing used by the Stage I harness."""
 
-# Node numbering follows topo-abilene-mod.txt / kite-pull-abilene-real.cpp.
-ROUTERS = [
+# Linux IFNAMSIZ is 16 including the trailing NUL, so interface names may use
+# at most 15 bytes. Mininet names interfaces "<node>-ethN".
+IFNAME_MAX_BYTES = 15
+
+# Node numbering and city names follow topo-abilene-mod.txt /
+# kite-pull-abilene-real.cpp.
+ORIGINAL_ROUTERS = [
     (0, "Seattle"),
     (1, "Sunnyvale"),
     (2, "Los-Angeles"),
@@ -15,11 +20,25 @@ ROUTERS = [
     (10, "New-York"),
 ]
 
+# Only names whose generated Mininet ifnames exceed 15 bytes are aliased.
+OPERATIONAL_ALIASES = {
+    "Los-Angeles": "LosAngeles",
+    "Kansas-City": "KansasCity",
+    "Indianapolis": "Indnapolis",
+}
+
+
+def operational_name(city):
+    return OPERATIONAL_ALIASES.get(city, city)
+
+
+ORIGINAL_CITY_BY_ID = {node_id: city for node_id, city in ORIGINAL_ROUTERS}
+ROUTERS = [(node_id, operational_name(city)) for node_id, city in ORIGINAL_ROUTERS]
 ROUTER_BY_ID = {node_id: name for node_id, name in ROUTERS}
 ROUTER_ID_BY_NAME = {name: node_id for node_id, name in ROUTERS}
 
-# 14 backbone links from topo-abilene-mod.txt.
-BACKBONE_LINKS = [
+# 14 backbone links from topo-abilene-mod.txt, using operational node names.
+ORIGINAL_BACKBONE_LINKS = [
     ("Seattle", "Sunnyvale"),
     ("Seattle", "Denver"),
     ("Sunnyvale", "Denver"),
@@ -34,6 +53,10 @@ BACKBONE_LINKS = [
     ("Indianapolis", "Chicago"),
     ("Chicago", "New-York"),
     ("Washington", "New-York"),
+]
+BACKBONE_LINKS = [
+    (operational_name(left), operational_name(right))
+    for left, right in ORIGINAL_BACKBONE_LINKS
 ]
 
 # Default real=false AP coordinates from kite-pull-abilene-real.cpp.
@@ -141,3 +164,37 @@ def rv_next_hops(consumer_node=0):
             raise RuntimeError("no /rv path from %s" % node)
         hops[node] = _first_hop(node, destination, prev)
     return hops
+
+
+def router_name_mapping():
+    return [
+        {
+            "id": node_id,
+            "original": city,
+            "operational": operational_name(city),
+        }
+        for node_id, city in ORIGINAL_ROUTERS
+    ]
+
+
+def topology_links(consumer_node=0):
+    if consumer_node not in ROUTER_BY_ID:
+        raise ValueError("consumer_node must be an Abilene router id 0..10")
+    links = list(BACKBONE_LINKS)
+    links.append((CONSUMER_NAME, ROUTER_BY_ID[consumer_node]))
+    links.append((RV_NAME, ROUTER_BY_ID[RV_NODE_ID]))
+    for _, name in ROUTERS:
+        links.append((PRODUCER_NAME, name))
+    return links
+
+
+def generated_ifnames(consumer_node=0):
+    """Return Mininet-style interface names and the next port number per node."""
+    ports = {}
+    ifnames = []
+    for left, right in topology_links(consumer_node):
+        for node in (left, right):
+            port = ports.get(node, 0)
+            ifnames.append("%s-eth%d" % (node, port))
+            ports[node] = port + 1
+    return ifnames, ports

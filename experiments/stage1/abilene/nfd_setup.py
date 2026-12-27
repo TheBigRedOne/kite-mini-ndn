@@ -201,7 +201,7 @@ def setup_static_faces_and_rv_routes(net, binaries, consumer_node):
             raise RuntimeError("route add /rv failed on %s: %s" % (node_name, output))
 
     # RV already owns /rv locally after kiterv registers it; still keep the
-    # Kansas-City attachment face available.
+    # KansasCity attachment face available.
     return {"faces": created, "rv_next_hops": hops}
 
 
