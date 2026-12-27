@@ -124,6 +124,39 @@ def write_metadata(run_dir, binaries, timeline, variant, nfd_info):
         handle.write("\n")
 
 
+def _node_home(node):
+    return node.params["params"]["homeDir"]
+
+
+def _run_in_node_home(node, command):
+    """Run a command in the node's own HOME/PIB namespace and require success."""
+    home = _node_home(node)
+    wrapped = "export HOME=%s && cd \"$HOME\" && %s; printf '\\n__EXIT:%%s' $?" % (home, command)
+    output = node.cmd(wrapped)
+    lines = output.splitlines()
+    if not lines or lines[-1] != "__EXIT:0":
+        raise RuntimeError("%s identity command failed: %s\n%s" % (node.name, command, output))
+    return "\n".join(lines[:-1])
+
+
+def _provision_signing_identity(node, identity):
+    _run_in_node_home(node, "ndnsec-key-gen %s >/dev/null" % identity)
+    _run_in_node_home(node, "ndnsec-set-default %s" % identity)
+    default_id = _run_in_node_home(node, "ndnsec-get-default").strip()
+    if default_id != identity:
+        raise RuntimeError("%s default identity is %s, expected %s" % (node.name, default_id, identity))
+    key = _run_in_node_home(node, "ndnsec-get-default -k -i %s" % identity).strip()
+    if not key:
+        raise RuntimeError("%s has no usable signing key for identity %s" % (node.name, identity))
+    cert_name = _run_in_node_home(node, "ndnsec-get-default -c -i %s" % identity).strip()
+    if not cert_name:
+        raise RuntimeError("%s has no default certificate for identity %s" % (node.name, identity))
+    cert = _run_in_node_home(node, "ndnsec-cert-dump -i %s" % identity)
+    if not cert.strip():
+        raise RuntimeError("%s could not dump a certificate for identity %s" % (node.name, identity))
+    return cert
+
+
 def prepare_identities(net, run_dir):
     producer = net[PRODUCER_NAME]
     rv = net[RV_NAME]
@@ -137,6 +170,13 @@ def prepare_identities(net, run_dir):
     shutil.copyfile(conf_src, conf_dst)
     shutil.copyfile(cert_src, os.path.join(run_dir, "producer.cert"))
 
+    # kiterv signs Ack and negotiation Data with identity /rv.
+    _provision_signing_identity(rv, RV_PREFIX)
+    rv_cert = os.path.join(run_dir, "rv-identity.cert")
+    with open(rv_cert, "w", encoding="utf-8") as handle:
+        handle.write(_run_in_node_home(rv, "ndnsec-cert-dump -i %s" % RV_PREFIX))
+        handle.write("\n")
+
 
 def start_apps(net, binaries, run_dir, duration_s):
     rv = net[RV_NAME]
@@ -145,7 +185,10 @@ def start_apps(net, binaries, run_dir, duration_s):
     consumer_bin = os.environ["KITE_CONSUMER_BIN"]
     consumer_log = os.path.join(run_dir, "consumer-events.jsonl")
 
-    rv.cmd("bash -lc 'NDN_LOG=kite.rv=DEBUG %s -c rv.conf %s > rv.log 2>&1 &'" % (binaries["KITERV_BIN"], RV_PREFIX))
+    rv.cmd(
+        "bash -lc 'export HOME=%s && cd \"$HOME\" && NDN_LOG=kite.rv=DEBUG %s -c rv.conf %s > rv.log 2>&1 &'"
+        % (_node_home(rv), binaries["KITERV_BIN"], RV_PREFIX)
+    )
     time.sleep(0.5)
     producer.cmd(
         "bash -lc 'NDN_LOG=kite.producer=DEBUG %s -r %s -p %s -i 2000 -l 2000 "
