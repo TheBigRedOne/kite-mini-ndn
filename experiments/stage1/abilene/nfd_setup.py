@@ -144,31 +144,124 @@ def parse_pid(output):
     return None
 
 
+def parse_proc_stat(stat_text):
+    """Parse state and starttime from /proc/<pid>/stat.
+
+    The comm field may contain spaces or parentheses, so parsing starts after
+    the last ')' rather than splitting the whole line.
+    """
+    rparen = stat_text.rfind(")")
+    if rparen == -1:
+        return None, None
+    fields = stat_text[rparen + 2:].split()
+    if not fields:
+        return None, None
+    state = fields[0]
+    starttime = fields[19] if len(fields) >= 20 else None
+    return state, starttime
+
+
 def read_process_identity(pid):
-    """Return process identity from /proc, or None if the PID is not running."""
-    proc_dir = "/proc/%d" % pid
-    if not os.path.isdir(proc_dir):
+    """Return process identity from /proc, or None if the PID is not running.
+
+    Startup verification still uses this helper. A missing /proc entry means
+    the process is absent. A transient read failure is not treated as absence
+    by teardown; teardown uses read_process_snapshot() instead.
+    """
+    snapshot = read_process_snapshot(pid)
+    if not snapshot.get("present") or not snapshot.get("readable"):
         return None
-    try:
-        exe = os.path.realpath(os.readlink(os.path.join(proc_dir, "exe")))
-        with open(os.path.join(proc_dir, "cmdline"), "rb") as handle:
-            cmdline = handle.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
-        with open(os.path.join(proc_dir, "stat"), "r", encoding="utf-8") as handle:
-            stat = handle.read()
-    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+    if snapshot.get("state") in ("Z", "X", "x"):
         return None
-    rparen = stat.rfind(")")
-    starttime = None
-    if rparen != -1:
-        fields = stat[rparen + 2:].split()
-        if len(fields) >= 20:
-            starttime = fields[19]
     return {
         "pid": pid,
-        "exe": exe,
-        "cmdline": cmdline,
-        "starttime": starttime,
+        "exe": snapshot.get("exe"),
+        "cmdline": snapshot.get("cmdline"),
+        "starttime": snapshot.get("starttime"),
     }
+
+
+def read_process_snapshot(pid):
+    """Read a conservative /proc snapshot for teardown classification."""
+    proc_dir = "/proc/%d" % pid
+    if not os.path.isdir(proc_dir):
+        return {"pid": pid, "present": False}
+
+    snapshot = {
+        "pid": pid,
+        "present": True,
+        "readable": False,
+        "state": None,
+        "starttime": None,
+        "exe": None,
+        "cmdline": None,
+        "error": None,
+    }
+    try:
+        with open(os.path.join(proc_dir, "stat"), "r", encoding="utf-8") as handle:
+            stat_text = handle.read()
+    except FileNotFoundError:
+        return {"pid": pid, "present": False}
+    except OSError as exc:
+        snapshot["error"] = str(exc)
+        return snapshot
+
+    state, starttime = parse_proc_stat(stat_text)
+    snapshot["state"] = state
+    snapshot["starttime"] = starttime
+    if state is None or starttime is None:
+        snapshot["error"] = "unparsed-stat"
+        return snapshot
+
+    if state in ("Z", "X", "x"):
+        snapshot["readable"] = True
+        return snapshot
+
+    try:
+        snapshot["exe"] = os.path.realpath(os.readlink(os.path.join(proc_dir, "exe")))
+        with open(os.path.join(proc_dir, "cmdline"), "rb") as handle:
+            snapshot["cmdline"] = handle.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except FileNotFoundError:
+        if not os.path.isdir(proc_dir):
+            return {"pid": pid, "present": False}
+        snapshot["error"] = "transient-exit-race"
+        return snapshot
+    except OSError as exc:
+        snapshot["error"] = str(exc)
+        return snapshot
+
+    snapshot["readable"] = True
+    return snapshot
+
+
+def classify_owned_process(record, snapshot):
+    """Classify one teardown observation of an owned NFD PID."""
+    if snapshot is None or not snapshot.get("present"):
+        return "absent"
+
+    starttime = snapshot.get("starttime")
+    recorded = record.get("starttime")
+    if recorded and starttime and starttime != recorded:
+        return "pid-reuse"
+
+    state = snapshot.get("state")
+    if state in ("Z", "X", "x"):
+        if recorded and starttime == recorded:
+            return "terminated"
+        if not recorded:
+            return "terminated"
+        return "transient"
+
+    if snapshot.get("error") or not snapshot.get("readable"):
+        return "transient"
+
+    cmdline = snapshot.get("cmdline") or ""
+    if not cmdline:
+        return "transient"
+
+    if identity_matches(record, snapshot):
+        return "owned-live"
+    return "mismatch"
 
 
 def identity_matches(record, identity):
@@ -299,32 +392,75 @@ def start_nfd(node, binaries, kite_iir, owned):
     }
 
 
-def _signal_owned(record, sig, read_identity, send_signal):
-    identity = read_identity(record["pid"])
-    if identity is None:
+def _observe_owned(record, read_snapshot, sleeper, attempts=3):
+    """Read and classify a PID, retrying only transient snapshots."""
+    last_status = "transient"
+    last_snapshot = None
+    for attempt in range(attempts):
+        last_snapshot = read_snapshot(record["pid"])
+        last_status = classify_owned_process(record, last_snapshot)
+        if last_status != "transient":
+            return last_status, last_snapshot
+        if attempt + 1 < attempts:
+            sleeper(0.05)
+    return last_status, last_snapshot
+
+
+def _signal_owned(record, sig, read_snapshot, send_signal, sleeper):
+    status, snapshot = _observe_owned(record, read_snapshot, sleeper)
+    if status in ("absent", "terminated"):
         return "already-exited"
-    if not identity_matches(record, identity):
+    if status == "pid-reuse":
+        raise RuntimeError("pid %s on %s was reused; refusing to signal replacement process"
+                           % (record["pid"], record["node"]))
+    if status == "mismatch":
         raise RuntimeError("refusing to signal pid %s on %s: process identity mismatch"
+                           % (record["pid"], record["node"]))
+    if status != "owned-live":
+        raise RuntimeError("pid %s on %s identity remained unreadable during teardown"
                            % (record["pid"], record["node"]))
     send_signal(record["pid"], sig)
     return "signalled"
 
 
+def _reap_pending(pending, read_snapshot, sleeper, deadline, clock):
+    failures = []
+    while pending and clock() < deadline:
+        still = []
+        for record in pending:
+            status, _snapshot = _observe_owned(record, read_snapshot, sleeper)
+            if status in ("absent", "terminated"):
+                continue
+            if status == "owned-live" or status == "transient":
+                still.append(record)
+                continue
+            if status == "pid-reuse":
+                failures.append("%s pid %s was reused after signalling" % (record["node"], record["pid"]))
+                continue
+            failures.append("%s pid %s identity mismatch after signalling" % (record["node"], record["pid"]))
+        pending = still
+        if pending:
+            sleeper(0.1)
+    return pending, failures
+
+
 def stop_owned_nfd(owned, timeout_s=5.0, kill_timeout_s=2.0,
-                   read_identity=None, send_signal=None, sleeper=None):
+                   read_snapshot=None, send_signal=None, sleeper=None, clock=None):
     """Terminate only NFD processes launched by the current Abilene run."""
-    if read_identity is None:
-        read_identity = read_process_identity
+    if read_snapshot is None:
+        read_snapshot = read_process_snapshot
     if send_signal is None:
         send_signal = os.kill
     if sleeper is None:
         sleeper = time.sleep
+    if clock is None:
+        clock = time.time
 
     failures = []
     pending = []
     for record in owned:
         try:
-            status = _signal_owned(record, SIGTERM, read_identity, send_signal)
+            status = _signal_owned(record, SIGTERM, read_snapshot, send_signal, sleeper)
             if status == "signalled":
                 pending.append(record)
         except ProcessLookupError:
@@ -332,25 +468,15 @@ def stop_owned_nfd(owned, timeout_s=5.0, kill_timeout_s=2.0,
         except Exception as exc:
             failures.append("%s pid %s: %s" % (record.get("node"), record.get("pid"), exc))
 
-    deadline = time.time() + timeout_s
-    while pending and time.time() < deadline:
-        still = []
-        for record in pending:
-            identity = read_identity(record["pid"])
-            if identity is None:
-                continue
-            if not identity_matches(record, identity):
-                failures.append("%s pid %s changed identity after SIGTERM" % (record["node"], record["pid"]))
-                continue
-            still.append(record)
-        pending = still
-        if pending:
-            sleeper(0.1)
+    pending, wait_failures = _reap_pending(
+        pending, read_snapshot, sleeper, clock() + timeout_s, clock
+    )
+    failures.extend(wait_failures)
 
     survivors = []
     for record in pending:
         try:
-            status = _signal_owned(record, SIGKILL, read_identity, send_signal)
+            status = _signal_owned(record, SIGKILL, read_snapshot, send_signal, sleeper)
             if status == "signalled":
                 survivors.append(record)
         except ProcessLookupError:
@@ -358,22 +484,15 @@ def stop_owned_nfd(owned, timeout_s=5.0, kill_timeout_s=2.0,
         except Exception as exc:
             failures.append("%s pid %s: %s" % (record.get("node"), record.get("pid"), exc))
 
-    deadline = time.time() + kill_timeout_s
-    while survivors and time.time() < deadline:
-        still = []
-        for record in survivors:
-            identity = read_identity(record["pid"])
-            if identity is None:
-                continue
-            if identity_matches(record, identity):
-                still.append(record)
-            else:
-                failures.append("%s pid %s changed identity after SIGKILL" % (record["node"], record["pid"]))
-        survivors = still
-        if survivors:
-            sleeper(0.1)
+    survivors, kill_failures = _reap_pending(
+        survivors, read_snapshot, sleeper, clock() + kill_timeout_s, clock
+    )
+    failures.extend(kill_failures)
 
     for record in survivors:
+        status, _snapshot = _observe_owned(record, read_snapshot, sleeper)
+        if status in ("absent", "terminated"):
+            continue
         failures.append("%s pid %s still running after SIGKILL" % (record["node"], record["pid"]))
 
     if failures:

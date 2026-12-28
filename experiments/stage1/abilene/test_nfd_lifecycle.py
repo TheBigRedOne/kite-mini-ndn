@@ -3,10 +3,21 @@
 
 import os
 import signal
+import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 
-from nfd_setup import identity_matches, parse_pid, stop_owned_nfd, wait_for_nfd_identity
+from nfd_setup import (
+    classify_owned_process,
+    identity_matches,
+    parse_pid,
+    parse_proc_stat,
+    read_process_snapshot,
+    stop_owned_nfd,
+    wait_for_nfd_identity,
+)
 
 
 class FakeProcessTable(object):
@@ -14,16 +25,22 @@ class FakeProcessTable(object):
         self.procs = {}
         self.signals = []
 
-    def add(self, pid, exe, cmdline, starttime="100"):
+    def add(self, pid, exe, cmdline, starttime="100", state="S"):
         self.procs[pid] = {
             "pid": pid,
+            "present": True,
+            "readable": True,
+            "state": state,
             "exe": exe,
             "cmdline": cmdline,
             "starttime": starttime,
+            "error": None,
         }
 
     def read(self, pid):
-        return self.procs.get(pid)
+        if pid not in self.procs:
+            return {"pid": pid, "present": False}
+        return self.procs[pid]
 
     def kill(self, pid, sig):
         self.signals.append((pid, sig))
@@ -56,6 +73,7 @@ class NfdLifecycleTest(unittest.TestCase):
 
     def test_identity_match_and_mismatch(self):
         identity = self.table.read(4242)
+        self.assertEqual(classify_owned_process(self.record, identity), "owned-live")
         self.assertTrue(identity_matches(self.record, identity))
         mismatched = dict(identity)
         mismatched["cmdline"] = "/opt/nfd --config /tmp/other/nfd.conf"
@@ -69,12 +87,12 @@ class NfdLifecycleTest(unittest.TestCase):
             [self.record],
             timeout_s=0.2,
             kill_timeout_s=0.2,
-            read_identity=self.table.read,
+            read_snapshot=self.table.read,
             send_signal=self.table.kill,
             sleeper=lambda _dt: None,
         )
         self.assertEqual(self.table.signals, [(4242, signal.SIGTERM)])
-        self.assertIsNone(self.table.read(4242))
+        self.assertFalse(self.table.read(4242)["present"])
 
     def test_already_exited_is_idempotent(self):
         self.table.procs.clear()
@@ -82,11 +100,19 @@ class NfdLifecycleTest(unittest.TestCase):
             [self.record],
             timeout_s=0.2,
             kill_timeout_s=0.2,
-            read_identity=self.table.read,
+            read_snapshot=self.table.read,
             send_signal=self.table.kill,
             sleeper=lambda _dt: None,
         )
         self.assertEqual(self.table.signals, [])
+        stop_owned_nfd(
+            [self.record],
+            timeout_s=0.2,
+            kill_timeout_s=0.2,
+            read_snapshot=self.table.read,
+            send_signal=self.table.kill,
+            sleeper=lambda _dt: None,
+        )
 
     def test_mismatched_identity_is_not_signalled(self):
         self.table.procs[4242]["cmdline"] = "/usr/bin/other --config /tmp/other.conf"
@@ -95,12 +121,101 @@ class NfdLifecycleTest(unittest.TestCase):
                 [self.record],
                 timeout_s=0.2,
                 kill_timeout_s=0.2,
-                read_identity=self.table.read,
+                read_snapshot=self.table.read,
                 send_signal=self.table.kill,
                 sleeper=lambda _dt: None,
             )
         self.assertEqual(self.table.signals, [])
         self.assertIn(4242, self.table.procs)
+
+    def test_zombie_after_sigterm_is_terminated(self):
+        def kill_to_zombie(pid, sig):
+            self.table.signals.append((pid, sig))
+            self.table.procs[pid]["state"] = "Z"
+            self.table.procs[pid]["cmdline"] = ""
+            self.table.procs[pid]["exe"] = None
+
+        stop_owned_nfd(
+            [self.record],
+            timeout_s=0.2,
+            kill_timeout_s=0.2,
+            read_snapshot=self.table.read,
+            send_signal=kill_to_zombie,
+            sleeper=lambda _dt: None,
+        )
+        self.assertEqual(self.table.signals, [(4242, signal.SIGTERM)])
+
+    def test_temporary_empty_cmdline_is_not_identity_change(self):
+        reads = {"count": 0}
+
+        def read(pid):
+            reads["count"] += 1
+            snapshot = dict(self.table.read(pid))
+            if self.table.signals and reads["count"] <= 4 and snapshot.get("present"):
+                snapshot["cmdline"] = ""
+            return snapshot
+
+        def kill(pid, sig):
+            self.table.signals.append((pid, sig))
+
+        def sleeper(_dt):
+            if len(self.table.signals) >= 1 and reads["count"] > 4:
+                self.table.procs.pop(4242, None)
+
+        stop_owned_nfd(
+            [self.record],
+            timeout_s=0.5,
+            kill_timeout_s=0.2,
+            read_snapshot=read,
+            send_signal=kill,
+            sleeper=sleeper,
+        )
+        self.assertEqual(self.table.signals, [(4242, signal.SIGTERM)])
+
+    def test_transient_proc_failure_is_not_success(self):
+        reads = {"count": 0}
+
+        def read(pid):
+            reads["count"] += 1
+            if self.table.signals and reads["count"] < 6:
+                return {
+                    "pid": pid,
+                    "present": True,
+                    "readable": False,
+                    "state": "S",
+                    "starttime": "100",
+                    "error": "transient",
+                }
+            return self.table.read(pid)
+
+        stop_owned_nfd(
+            [self.record],
+            timeout_s=0.5,
+            kill_timeout_s=0.2,
+            read_snapshot=read,
+            send_signal=self.table.kill,
+            sleeper=lambda _dt: None,
+        )
+        self.assertEqual(self.table.signals, [(4242, signal.SIGTERM)])
+        self.assertFalse(self.table.read(4242)["present"])
+
+    def test_pid_reuse_is_not_signalled(self):
+        def kill_then_reuse(pid, sig):
+            self.table.signals.append((pid, sig))
+            self.table.add(pid, os.path.realpath("/usr/bin/other"), "/usr/bin/other", starttime="999")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            stop_owned_nfd(
+                [self.record],
+                timeout_s=0.2,
+                kill_timeout_s=0.2,
+                read_snapshot=self.table.read,
+                send_signal=kill_then_reuse,
+                sleeper=lambda _dt: None,
+            )
+        self.assertIn("reused", str(ctx.exception))
+        self.assertEqual(self.table.signals, [(4242, signal.SIGTERM)])
+        self.assertEqual(self.table.procs[4242]["starttime"], "999")
 
     def test_sigkill_after_sigterm_timeout(self):
         def stubborn_kill(pid, sig):
@@ -112,7 +227,7 @@ class NfdLifecycleTest(unittest.TestCase):
             [self.record],
             timeout_s=0.0,
             kill_timeout_s=0.2,
-            read_identity=self.table.read,
+            read_snapshot=self.table.read,
             send_signal=stubborn_kill,
             sleeper=lambda _dt: None,
         )
@@ -270,6 +385,49 @@ class StartupIdentityTest(unittest.TestCase):
             )
         self.assertIn("PID 14899 was replaced during startup", str(ctx.exception))
         self.assertIsNone(self.record["starttime"])
+
+
+@unittest.skipUnless(os.path.isdir("/proc"), "real /proc lifecycle test requires Linux")
+class LinuxProcessLifecycleTest(unittest.TestCase):
+    def test_owned_subprocess_sigterm(self):
+        marker = "kite-lifecycle-owned-marker"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", marker],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            snapshot = None
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                snapshot = read_process_snapshot(proc.pid)
+                if snapshot.get("readable") and marker in (snapshot.get("cmdline") or ""):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(snapshot)
+            self.assertTrue(snapshot.get("readable"))
+            record = {
+                "node": "linux-test",
+                "pid": proc.pid,
+                "binary": snapshot["exe"],
+                "conf": marker,
+                "starttime": snapshot["starttime"],
+            }
+            self.assertEqual(classify_owned_process(record, snapshot), "owned-live")
+            stop_owned_nfd([record], timeout_s=2.0, kill_timeout_s=1.0)
+            proc.wait(timeout=2.0)
+            final = read_process_snapshot(proc.pid)
+            self.assertIn(classify_owned_process(record, final), ("absent", "terminated"))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+    def test_parse_proc_stat_current_process(self):
+        with open("/proc/%d/stat" % os.getpid(), "r", encoding="utf-8") as handle:
+            state, starttime = parse_proc_stat(handle.read())
+        self.assertTrue(state)
+        self.assertTrue(starttime)
 
 
 class RunPilotCleanupIntegrationTest(unittest.TestCase):
