@@ -17,6 +17,8 @@ from abilene import (
 TRACE_STRATEGY = "/localhost/nfd/strategy/trace-forwarding"
 SIGTERM = getattr(signal, "SIGTERM", 15)
 SIGKILL = getattr(signal, "SIGKILL", 9)
+STARTUP_IDENTITY_TIMEOUT_S = 2.0
+STARTUP_IDENTITY_POLL_S = 0.05
 
 
 def require_isolated_binaries():
@@ -201,6 +203,62 @@ def find_pid_by_owned_config(binary, conf_path):
     return None
 
 
+def process_alive(pid):
+    return os.path.isdir("/proc/%d" % pid)
+
+
+def wait_for_nfd_identity(record, timeout_s=STARTUP_IDENTITY_TIMEOUT_S,
+                          poll_s=STARTUP_IDENTITY_POLL_S, read_identity=None,
+                          is_alive=None, sleeper=None, clock=None):
+    """Wait until the launched PID becomes the expected NFD process.
+
+    A short-lived shell-to-NFD exec() of the same PID/starttime is allowed.
+    PID reuse, a changed starttime, or a persistent foreign identity is rejected.
+    """
+    if read_identity is None:
+        read_identity = read_process_identity
+    if is_alive is None:
+        is_alive = process_alive
+    if sleeper is None:
+        sleeper = time.sleep
+    if clock is None:
+        clock = time.time
+
+    observed_starttime = None
+    last_identity = None
+    deadline = clock() + timeout_s
+    while True:
+        identity = read_identity(record["pid"])
+        alive = is_alive(record["pid"])
+        if identity is not None:
+            last_identity = identity
+            starttime = identity.get("starttime")
+            if observed_starttime is None:
+                observed_starttime = starttime
+            elif starttime != observed_starttime:
+                raise RuntimeError(
+                    "NFD on %s PID %s was replaced during startup: starttime %s -> %s"
+                    % (record["node"], record["pid"], observed_starttime, starttime)
+                )
+            probe = dict(record)
+            probe["starttime"] = observed_starttime
+            if identity_matches(probe, identity):
+                record["starttime"] = observed_starttime
+                return identity
+        elif not alive:
+            raise RuntimeError(
+                "NFD on %s exited before identity confirmation: pid=%s last_identity=%s"
+                % (record["node"], record["pid"], last_identity)
+            )
+
+        if clock() >= deadline:
+            raise RuntimeError(
+                "NFD on %s identity confirmation timed out: pid=%s last_identity=%s"
+                % (record["node"], record["pid"], last_identity)
+            )
+        sleeper(poll_s)
+
+
 def start_nfd(node, binaries, kite_iir, owned):
     home_dir = node.params["params"]["homeDir"]
     sock_path = os.path.join(home_dir, "nfd.sock")
@@ -208,6 +266,8 @@ def start_nfd(node, binaries, kite_iir, owned):
     node.cmd("ndnsec-key-gen /localhost/operator | ndnsec-cert-install - >/dev/null 2>&1")
     log_path = os.path.join(home_dir, "nfd.log")
     binary = binaries["KITE_NFD_BIN"]
+    # Mininet Host.cmd runs this in the node shell. $! is the background PID,
+    # which may briefly still be the shell before it execs the NFD binary.
     output = node.cmd("%s --config %s > %s 2>&1 & echo $!" % (binary, conf_path, log_path))
     pid = parse_pid(output)
     if pid is None:
@@ -215,21 +275,18 @@ def start_nfd(node, binaries, kite_iir, owned):
     if pid is None:
         raise RuntimeError("failed to capture NFD PID on %s: %s" % (node.name, output))
 
-    identity = read_process_identity(pid)
     record = {
         "node": node.name,
         "pid": pid,
         "binary": binary,
         "conf": conf_path,
-        "starttime": None if identity is None else identity.get("starttime"),
+        "starttime": None,
     }
     # Register immediately so a later startup failure can still clean this process.
     owned.append(record)
     node.cmd("echo %d > %s" % (pid, os.path.join(home_dir, "nfd.pid")))
 
-    if identity is None or not identity_matches(record, identity):
-        raise RuntimeError("NFD on %s failed to start or identity mismatch: pid=%s output=%s"
-                           % (node.name, pid, output))
+    wait_for_nfd_identity(record)
 
     return {
         "homeDir": home_dir,

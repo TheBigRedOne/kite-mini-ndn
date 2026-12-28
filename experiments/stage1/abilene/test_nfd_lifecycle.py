@@ -6,7 +6,7 @@ import signal
 import unittest
 from pathlib import Path
 
-from nfd_setup import identity_matches, parse_pid, stop_owned_nfd
+from nfd_setup import identity_matches, parse_pid, stop_owned_nfd, wait_for_nfd_identity
 
 
 class FakeProcessTable(object):
@@ -51,6 +51,7 @@ class NfdLifecycleTest(unittest.TestCase):
 
     def test_parse_pid(self):
         self.assertEqual(parse_pid("12345\n"), 12345)
+        self.assertEqual(parse_pid("[1] 14899\n14899\n"), 14899)
         self.assertIsNone(parse_pid("no pid here"))
 
     def test_identity_match_and_mismatch(self):
@@ -119,6 +120,156 @@ class NfdLifecycleTest(unittest.TestCase):
             self.table.signals,
             [(4242, signal.SIGTERM), (4242, getattr(signal, "SIGKILL", 9))],
         )
+
+
+class StartupIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.record = {
+            "node": "Atlanta",
+            "pid": 14899,
+            "binary": "/opt/nfd",
+            "conf": "/tmp/minindn-kite-abilene-kite/Atlanta/nfd.conf",
+            "starttime": None,
+        }
+        self.nfd_exe = os.path.realpath("/opt/nfd")
+        self.nfd_cmd = "/opt/nfd --config /tmp/minindn-kite-abilene-kite/Atlanta/nfd.conf"
+        self.now = 0.0
+
+    def clock(self):
+        return self.now
+
+    def sleeper(self, dt):
+        self.now += dt
+
+    def test_immediate_identity_success(self):
+        table = {
+            14899: {
+                "pid": 14899,
+                "exe": self.nfd_exe,
+                "cmdline": self.nfd_cmd,
+                "starttime": "100",
+            }
+        }
+        identity = wait_for_nfd_identity(
+            self.record,
+            timeout_s=0.2,
+            poll_s=0.05,
+            read_identity=table.get,
+            is_alive=lambda pid: pid in table,
+            sleeper=self.sleeper,
+            clock=self.clock,
+        )
+        self.assertEqual(identity["exe"], self.nfd_exe)
+        self.assertEqual(self.record["starttime"], "100")
+        self.assertEqual(self.now, 0.0)
+
+    def test_shell_to_nfd_exec_transition(self):
+        states = [
+            {
+                "pid": 14899,
+                "exe": os.path.realpath("/bin/bash"),
+                "cmdline": "bash -c /opt/nfd --config /tmp/minindn-kite-abilene-kite/Atlanta/nfd.conf",
+                "starttime": "100",
+            },
+            {
+                "pid": 14899,
+                "exe": self.nfd_exe,
+                "cmdline": self.nfd_cmd,
+                "starttime": "100",
+            },
+        ]
+
+        def read(_pid):
+            return states[0] if states else None
+
+        def sleeper(dt):
+            self.now += dt
+            if len(states) > 1:
+                states.pop(0)
+
+        identity = wait_for_nfd_identity(
+            self.record,
+            timeout_s=0.5,
+            poll_s=0.05,
+            read_identity=read,
+            is_alive=lambda _pid: bool(states),
+            sleeper=sleeper,
+            clock=self.clock,
+        )
+        self.assertEqual(identity["cmdline"], self.nfd_cmd)
+        self.assertEqual(self.record["starttime"], "100")
+
+    def test_early_process_exit(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            wait_for_nfd_identity(
+                self.record,
+                timeout_s=0.2,
+                poll_s=0.05,
+                read_identity=lambda _pid: None,
+                is_alive=lambda _pid: False,
+                sleeper=self.sleeper,
+                clock=self.clock,
+            )
+        self.assertIn("exited before identity confirmation", str(ctx.exception))
+
+    def test_persistent_incorrect_identity_times_out(self):
+        table = {
+            14899: {
+                "pid": 14899,
+                "exe": os.path.realpath("/bin/bash"),
+                "cmdline": "bash",
+                "starttime": "100",
+            }
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            wait_for_nfd_identity(
+                self.record,
+                timeout_s=0.1,
+                poll_s=0.05,
+                read_identity=table.get,
+                is_alive=lambda pid: pid in table,
+                sleeper=self.sleeper,
+                clock=self.clock,
+            )
+        self.assertIn("identity confirmation timed out", str(ctx.exception))
+        self.assertIsNone(self.record["starttime"])
+
+    def test_changed_starttime_is_rejected(self):
+        states = [
+            {
+                "pid": 14899,
+                "exe": os.path.realpath("/bin/bash"),
+                "cmdline": "bash",
+                "starttime": "100",
+            },
+            {
+                "pid": 14899,
+                "exe": self.nfd_exe,
+                "cmdline": self.nfd_cmd,
+                "starttime": "200",
+            },
+        ]
+
+        def read(_pid):
+            return states[0]
+
+        def sleeper(dt):
+            self.now += dt
+            if len(states) > 1:
+                states.pop(0)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            wait_for_nfd_identity(
+                self.record,
+                timeout_s=0.5,
+                poll_s=0.05,
+                read_identity=read,
+                is_alive=lambda _pid: True,
+                sleeper=sleeper,
+                clock=self.clock,
+            )
+        self.assertIn("PID 14899 was replaced during startup", str(ctx.exception))
+        self.assertIsNone(self.record["starttime"])
 
 
 class RunPilotCleanupIntegrationTest(unittest.TestCase):
