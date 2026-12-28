@@ -1,6 +1,7 @@
 """Start isolated NFD instances and install /rv routes plus TraceForwarding."""
 
 import os
+import signal
 import time
 
 from abilene import (
@@ -14,6 +15,8 @@ from abilene import (
 )
 
 TRACE_STRATEGY = "/localhost/nfd/strategy/trace-forwarding"
+SIGTERM = getattr(signal, "SIGTERM", 15)
+SIGKILL = getattr(signal, "SIGKILL", 9)
 
 
 def require_isolated_binaries():
@@ -132,20 +135,193 @@ rib
     return conf_path
 
 
-def start_nfd(node, binaries, kite_iir):
+def parse_pid(output):
+    for token in reversed(output.replace("\r", "\n").split()):
+        if token.isdigit():
+            return int(token)
+    return None
+
+
+def read_process_identity(pid):
+    """Return process identity from /proc, or None if the PID is not running."""
+    proc_dir = "/proc/%d" % pid
+    if not os.path.isdir(proc_dir):
+        return None
+    try:
+        exe = os.path.realpath(os.readlink(os.path.join(proc_dir, "exe")))
+        with open(os.path.join(proc_dir, "cmdline"), "rb") as handle:
+            cmdline = handle.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        with open(os.path.join(proc_dir, "stat"), "r", encoding="utf-8") as handle:
+            stat = handle.read()
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    rparen = stat.rfind(")")
+    starttime = None
+    if rparen != -1:
+        fields = stat[rparen + 2:].split()
+        if len(fields) >= 20:
+            starttime = fields[19]
+    return {
+        "pid": pid,
+        "exe": exe,
+        "cmdline": cmdline,
+        "starttime": starttime,
+    }
+
+
+def identity_matches(record, identity):
+    if identity is None:
+        return False
+    expected_exe = os.path.realpath(record["binary"])
+    if identity.get("exe") != expected_exe:
+        return False
+    cmdline = identity.get("cmdline") or ""
+    if record["conf"] not in cmdline:
+        return False
+    if record.get("starttime") and identity.get("starttime") != record.get("starttime"):
+        return False
+    return True
+
+
+def find_pid_by_owned_config(binary, conf_path):
+    expected_exe = os.path.realpath(binary)
+    matches = []
+    try:
+        pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        identity = read_process_identity(pid)
+        if identity is None:
+            continue
+        if identity.get("exe") == expected_exe and conf_path in (identity.get("cmdline") or ""):
+            matches.append(pid)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def start_nfd(node, binaries, kite_iir, owned):
     home_dir = node.params["params"]["homeDir"]
     sock_path = os.path.join(home_dir, "nfd.sock")
     conf_path = write_nfd_conf(home_dir, sock_path, kite_iir)
     node.cmd("ndnsec-key-gen /localhost/operator | ndnsec-cert-install - >/dev/null 2>&1")
     log_path = os.path.join(home_dir, "nfd.log")
-    node.cmd("%s --config %s > %s 2>&1 &" % (binaries["KITE_NFD_BIN"], conf_path, log_path))
+    binary = binaries["KITE_NFD_BIN"]
+    output = node.cmd("%s --config %s > %s 2>&1 & echo $!" % (binary, conf_path, log_path))
+    pid = parse_pid(output)
+    if pid is None:
+        pid = find_pid_by_owned_config(binary, conf_path)
+    if pid is None:
+        raise RuntimeError("failed to capture NFD PID on %s: %s" % (node.name, output))
+
+    identity = read_process_identity(pid)
+    record = {
+        "node": node.name,
+        "pid": pid,
+        "binary": binary,
+        "conf": conf_path,
+        "starttime": None if identity is None else identity.get("starttime"),
+    }
+    # Register immediately so a later startup failure can still clean this process.
+    owned.append(record)
+    node.cmd("echo %d > %s" % (pid, os.path.join(home_dir, "nfd.pid")))
+
+    if identity is None or not identity_matches(record, identity):
+        raise RuntimeError("NFD on %s failed to start or identity mismatch: pid=%s output=%s"
+                           % (node.name, pid, output))
+
     return {
         "homeDir": home_dir,
         "sock": sock_path,
         "conf": conf_path,
         "log": log_path,
-        "binary": binaries["KITE_NFD_BIN"],
+        "binary": binary,
+        "pid": pid,
+        "starttime": record["starttime"],
     }
+
+
+def _signal_owned(record, sig, read_identity, send_signal):
+    identity = read_identity(record["pid"])
+    if identity is None:
+        return "already-exited"
+    if not identity_matches(record, identity):
+        raise RuntimeError("refusing to signal pid %s on %s: process identity mismatch"
+                           % (record["pid"], record["node"]))
+    send_signal(record["pid"], sig)
+    return "signalled"
+
+
+def stop_owned_nfd(owned, timeout_s=5.0, kill_timeout_s=2.0,
+                   read_identity=None, send_signal=None, sleeper=None):
+    """Terminate only NFD processes launched by the current Abilene run."""
+    if read_identity is None:
+        read_identity = read_process_identity
+    if send_signal is None:
+        send_signal = os.kill
+    if sleeper is None:
+        sleeper = time.sleep
+
+    failures = []
+    pending = []
+    for record in owned:
+        try:
+            status = _signal_owned(record, SIGTERM, read_identity, send_signal)
+            if status == "signalled":
+                pending.append(record)
+        except ProcessLookupError:
+            continue
+        except Exception as exc:
+            failures.append("%s pid %s: %s" % (record.get("node"), record.get("pid"), exc))
+
+    deadline = time.time() + timeout_s
+    while pending and time.time() < deadline:
+        still = []
+        for record in pending:
+            identity = read_identity(record["pid"])
+            if identity is None:
+                continue
+            if not identity_matches(record, identity):
+                failures.append("%s pid %s changed identity after SIGTERM" % (record["node"], record["pid"]))
+                continue
+            still.append(record)
+        pending = still
+        if pending:
+            sleeper(0.1)
+
+    survivors = []
+    for record in pending:
+        try:
+            status = _signal_owned(record, SIGKILL, read_identity, send_signal)
+            if status == "signalled":
+                survivors.append(record)
+        except ProcessLookupError:
+            continue
+        except Exception as exc:
+            failures.append("%s pid %s: %s" % (record.get("node"), record.get("pid"), exc))
+
+    deadline = time.time() + kill_timeout_s
+    while survivors and time.time() < deadline:
+        still = []
+        for record in survivors:
+            identity = read_identity(record["pid"])
+            if identity is None:
+                continue
+            if identity_matches(record, identity):
+                still.append(record)
+            else:
+                failures.append("%s pid %s changed identity after SIGKILL" % (record["node"], record["pid"]))
+        survivors = still
+        if survivors:
+            sleeper(0.1)
+
+    for record in survivors:
+        failures.append("%s pid %s still running after SIGKILL" % (record["node"], record["pid"]))
+
+    if failures:
+        raise RuntimeError("NFD cleanup failed: %s" % "; ".join(failures))
+    return True
 
 
 def wait_for_nfd(node, binaries, timeout_s=5.0):

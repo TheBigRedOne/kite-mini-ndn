@@ -33,6 +33,7 @@ from nfd_setup import (
     require_isolated_binaries,
     setup_static_faces_and_rv_routes,
     start_nfd,
+    stop_owned_nfd,
     wait_for_nfd,
 )
 
@@ -233,9 +234,13 @@ def run_minindn():
     ndn.start()
 
     nfd_info = {}
+    owned_nfd = []
+    experiment_error = None
+    cleanup_error = None
+    stop_error = None
     try:
         for host in ndn.net.hosts:
-            nfd_info[host.name] = start_nfd(host, binaries, kite_iir)
+            nfd_info[host.name] = start_nfd(host, binaries, kite_iir, owned_nfd)
         time.sleep(1.0)
         for host in ndn.net.hosts:
             if not wait_for_nfd(host, binaries):
@@ -303,8 +308,29 @@ def run_minindn():
             handle.write("\n")
         summary = collect_run(run_dir, node_homes)
         info("pilot summary: %s\n" % json.dumps(summary))
+    except Exception as exc:
+        experiment_error = exc
     finally:
-        ndn.stop()
+        # Stop owned NFD processes before Mininet host teardown. NFD treats
+        # SIGHUP as a config reload, so Host.terminate() does not stop it.
+        try:
+            stop_owned_nfd(owned_nfd)
+        except Exception as exc:
+            cleanup_error = exc
+        try:
+            ndn.stop()
+        except Exception as exc:
+            stop_error = exc
+
+    errors = []
+    if experiment_error is not None:
+        errors.append("experiment failed: %s" % experiment_error)
+    if cleanup_error is not None:
+        errors.append("NFD cleanup failed: %s" % cleanup_error)
+    if stop_error is not None:
+        errors.append("Mini-NDN stop failed: %s" % stop_error)
+    if errors:
+        raise RuntimeError("; ".join(errors))
 
 
 def main():
