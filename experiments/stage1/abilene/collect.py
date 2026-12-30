@@ -189,6 +189,15 @@ def summarize_consumer(events):
     unsatisfied = [seq for seq in unique_tx if seq not in set(unique_rx)]
     outstanding = sorted({e["seq"] for e in outstanding_events})
     retransmissions = [e for e in tx if e.get("retx")]
+    hop_present = [
+        e for e in rx
+        if e.get("hop_count_present") is True and e.get("hop_count") is not None
+    ]
+    hop_missing = [
+        e for e in rx
+        if not (e.get("hop_count_present") is True and e.get("hop_count") is not None)
+    ]
+    hop_values = [e["hop_count"] for e in hop_present]
     return {
         "interest_transmissions": len(tx),
         "interest_retransmissions": len(retransmissions),
@@ -209,6 +218,9 @@ def summarize_consumer(events):
         "unique_requested_without_data_sequences": unsatisfied,
         "outstanding_at_shutdown": len(outstanding),
         "outstanding_sequences": outstanding,
+        "hop_count_observations_present": len(hop_present),
+        "hop_count_observations_missing": len(hop_missing),
+        "hop_count_average": (sum(hop_values) / len(hop_values)) if hop_values else None,
     }
 
 

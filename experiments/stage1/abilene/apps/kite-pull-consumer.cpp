@@ -4,6 +4,7 @@
 
 #include <ndn-cxx/face.hpp>
 #include <ndn-cxx/lp/nack.hpp>
+#include <ndn-cxx/lp/tags.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
 #include <ndn-cxx/util/time.hpp>
 
@@ -166,8 +167,15 @@ private:
     os << "{\"t_mono_ns\":" << monotonicNow().count()
        << ",\"event\":\"data_rx\",\"seq\":" << seq
        << ",\"name\":\"" << data.getName() << "\""
-       << ",\"content_bytes\":" << data.getContent().value_size()
-       << "}";
+       << ",\"content_bytes\":" << data.getContent().value_size();
+    auto hopCountTag = data.getTag<ndn::lp::HopCountTag>();
+    if (hopCountTag != nullptr) {
+      os << ",\"hop_count_present\":true,\"hop_count\":" << *hopCountTag;
+    }
+    else {
+      os << ",\"hop_count_present\":false";
+    }
+    os << "}";
     m_logger.write(os.str());
   }
 
