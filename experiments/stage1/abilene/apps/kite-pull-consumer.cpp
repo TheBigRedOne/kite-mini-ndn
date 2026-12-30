@@ -82,12 +82,14 @@ private:
     if (first) {
       m_sendScheduled = true;
       m_sendEvent = m_scheduler.schedule(ndn::time::milliseconds(0), [this] { sendPacket(); });
+      logScheduled();
       m_first = false;
     }
     else if (!m_sendScheduled) {
       auto interval = ndn::time::milliseconds(static_cast<int>(1000.0 / m_frequency));
       m_sendScheduled = true;
       m_sendEvent = m_scheduler.schedule(interval, [this] { sendPacket(); });
+      logScheduled();
     }
   }
 
@@ -170,6 +172,15 @@ private:
   }
 
   void
+  logScheduled()
+  {
+    std::ostringstream os;
+    os << "{\"t_mono_ns\":" << monotonicNow().count()
+       << ",\"event\":\"interest_scheduled\"}";
+    m_logger.write(os.str());
+  }
+
+  void
   logTx(uint32_t seq, bool retx, const ndn::Name& name)
   {
     std::ostringstream os;
@@ -177,6 +188,15 @@ private:
        << ",\"event\":\"interest_tx\",\"seq\":" << seq
        << ",\"retx\":" << (retx ? "true" : "false")
        << ",\"name\":\"" << name << "\"}";
+    m_logger.write(os.str());
+  }
+
+  void
+  logOutstanding(uint32_t seq)
+  {
+    std::ostringstream os;
+    os << "{\"t_mono_ns\":" << monotonicNow().count()
+       << ",\"event\":\"shutdown_outstanding\",\"seq\":" << seq << "}";
     m_logger.write(os.str());
   }
 
@@ -197,6 +217,14 @@ private:
     m_running = false;
     m_sendEvent.cancel();
     m_retxEvent.cancel();
+    std::set<uint32_t> outstanding;
+    for (const auto& entry : m_pending) {
+      outstanding.insert(entry.first);
+    }
+    outstanding.insert(m_retxSeqs.begin(), m_retxSeqs.end());
+    for (uint32_t seq : outstanding) {
+      logOutstanding(seq);
+    }
     m_face.getIoContext().stop();
   }
 

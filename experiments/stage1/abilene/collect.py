@@ -61,15 +61,19 @@ def parse_rv_log(path):
 
 
 def summarize_consumer(events):
+    scheduled = [e for e in events if e.get("event") == "interest_scheduled"]
     tx = [e for e in events if e.get("event") == "interest_tx"]
     rx = [e for e in events if e.get("event") == "data_rx"]
     timeouts = [e for e in events if e.get("event") == "interest_timeout"]
+    outstanding_events = [e for e in events if e.get("event") == "shutdown_outstanding"]
     unique_tx = sorted({e["seq"] for e in tx})
     unique_rx = sorted({e["seq"] for e in rx})
     unsatisfied = [seq for seq in unique_tx if seq not in set(unique_rx)]
+    outstanding = sorted({e["seq"] for e in outstanding_events})
+    retransmissions = [e for e in tx if e.get("retx")]
     return {
         "interest_transmissions": len(tx),
-        "interest_retransmissions": len([e for e in tx if e.get("retx")]),
+        "interest_retransmissions": len(retransmissions),
         "unique_interests_sent": len(unique_tx),
         "data_receptions": len(rx),
         "unique_data_received": len(unique_rx),
@@ -78,6 +82,15 @@ def summarize_consumer(events):
         "unsatisfied_unique_interests": len(unsatisfied),
         "unsatisfied_sequences": unsatisfied,
         "payload_sizes": sorted({e.get("content_bytes") for e in rx if "content_bytes" in e}),
+        "scheduled_sends": len(scheduled),
+        "interest_expression_attempts": len(tx),
+        "unique_requested_sequences": len(unique_tx),
+        "retransmission_attempts": len(retransmissions),
+        "unique_received_sequences": len(unique_rx),
+        "unique_requested_without_data": len(unsatisfied),
+        "unique_requested_without_data_sequences": unsatisfied,
+        "outstanding_at_shutdown": len(outstanding),
+        "outstanding_sequences": outstanding,
     }
 
 
